@@ -1,0 +1,30 @@
+# cached stuff
+__pycache__/
+*.pyc
+*.pyo
+
+# environments
+venv/
+.venv/
+env/
+
+# data (too large for git)
+data/
+*.npy
+
+# saved models
+checkpoints/
+*.pt
+
+# prediction outputs
+results_*.csv
+*.log
+
+# os junk
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ide
+.vscode/
+.idea/
