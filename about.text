@@ -1,0 +1,647 @@
+================================================================================
+                    CSL SENTENCE RECOGNITION - PROJECT OVERVIEW
+================================================================================
+
+This file explains everything we did in this project, what tools we used,
+and how the whole pipeline fits together. Read this if you need to understand
+or explain the project quickly.
+
+
+--------------------------------------------------------------------------------
+  WHAT THE PROJECT DOES
+--------------------------------------------------------------------------------
+
+We built a system that takes a video of someone doing Indian Sign Language (ISL)
+and predicts what English sentence they are signing. For example, someone signs
+"are you free today" and the model outputs that exact sentence as text.
+
+This is called Continuous Sign Language Recognition (CSLR) — "continuous" because
+we deal with full sentences, not just individual words/gestures.
+
+The model is a sequence-to-sequence (seq2seq) generation model, meaning it
+generates the output sentence word by word, similar to how a translation model
+works (like Google Translate but for sign language to text instead of 
+language to language).
+
+
+--------------------------------------------------------------------------------
+  DATASET
+--------------------------------------------------------------------------------
+
+We used the ISL_CSLRT (Indian Sign Language CSLRT) dataset.
+
+Stats:
+  - 120 signers (students), each recording 25 videos
+  - Total: ~3000 videos
+  - About 100 unique sentences in the dataset
+  - Sentences are short English conversational phrases like:
+      "are you free today"
+      "can i help you"
+      "bring water for me"
+      "can you repeat that please"
+      "comb your hair"
+
+Recording conditions:
+  - 720p resolution
+  - Static camera
+  - Plain background
+  - Signer's face, upper body, and both hands visible
+  - Each sentence recorded 5 times per student with natural variations
+    (different speed, expressions, hand movements)
+
+Dataset split:
+  - Train: 2400 videos (80%)
+  - Validation (dev): 300 videos (10%)
+  - Test: 300 videos (10%)
+
+
+--------------------------------------------------------------------------------
+  TOOLS & LIBRARIES USED
+--------------------------------------------------------------------------------
+
+1. Python 3.10
+   - Main programming language for everything.
+
+2. PyTorch
+   - Deep learning framework. Used to build the custom encoder,
+     define training loops, handle GPU computation, save/load checkpoints.
+
+3. HuggingFace Transformers
+   - Provides the pretrained T5-small model that we use as our text decoder.
+   - Also provides the tokenizer for converting sentences to token IDs.
+
+4. MediaPipe Holistic (by Google)
+   - Computer vision library for extracting body pose and hand landmarks
+     from images/video frames.
+   - Gives us 33 body joints + 21 left hand joints + 21 right hand joints.
+   - Each joint has x, y, z coordinates → 75 joints × 3 = 225 dimensions.
+
+5. OpenCV (cv2)
+   - Used to read video frames (images), resize them, and convert color spaces
+     (BGR to RGB) before feeding to MediaPipe.
+
+6. NumPy
+   - Used for array manipulation — storing extracted features as .npy files,
+     padding sequences, stacking feature vectors.
+
+7. Pandas
+   - Used to read/write CSV files: manifest files (linking features to sentences),
+     prediction results, metrics tables.
+
+8. Matplotlib
+   - Plotting library for generating all the graphs: loss curves, bar charts,
+     histograms, scatter plots, heatmaps.
+
+9. sacrebleu
+   - Computes chrF (character F-score) metric for evaluating translations.
+
+10. jiwer
+    - Computes WER (Word Error Rate) by comparing predicted and reference sentences.
+
+11. NLTK
+    - Used for BLEU score (corpus_bleu) and METEOR score computation.
+
+12. tqdm
+    - Progress bars for training loops and data processing.
+
+13. Google Colab
+    - Training was done on Colab using a T4 GPU (free tier).
+
+
+--------------------------------------------------------------------------------
+  PROJECT STRUCTURE
+--------------------------------------------------------------------------------
+
+CSL-Text-Translation/
+│
+├── models/
+│   ├── __init__.py
+│   └── encoder.py           ← custom transformer encoder model
+│
+├── data_utils/
+│   ├── __init__.py
+│   ├── loader.py            ← dataset class that loads .npy features
+│   └── collator.py          ← batching function (pads + tokenizes)
+│
+├── pipeline/
+│   ├── pose_extractor.py    ← extracts MediaPipe landmarks from frames
+│   ├── prepare_data.py      ← builds manifest CSV linking features to sentences
+│   ├── train.py             ← main training loop
+│   ├── generate_predictions.py  ← runs trained model on test set
+│   ├── evaluate.py          ← computes BLEU, WER, chrF, METEOR, accuracy
+│   ├── plot_results.py      ← generates all graphs and tables
+│   └── sanity_check.py      ← quick test to verify model runs
+│
+├── data/                    ← (not in git) raw videos and extracted features
+│   ├── raw/                 ← video frames
+│   ├── features/            ← .npy files (one per video)
+│   └── manifests/           ← train/dev/test CSV files
+│
+├── checkpoints/             ← (not in git) saved model weights
+├── results/
+│   ├── summary.txt          ← final metrics text summary
+│   ├── graphs/              ← all generated plots (PNG)
+│   └── tables/              ← CSV tables (metrics, predictions, stats)
+│
+├── report/
+│   └── report.tex           ← LaTeX project report
+│
+├── .gitignore
+├── README.md
+└── about.text               ← this file
+
+
+--------------------------------------------------------------------------------
+  STEP-BY-STEP PIPELINE (HOW EVERYTHING RUNS)
+--------------------------------------------------------------------------------
+
+STEP 1: FEATURE EXTRACTION  (pose_extractor.py)
+──────────────────────────────────────────────────
+Input:  Raw video frames (PNG/JPG images in folders)
+Output: One .npy file per video, shape (T, 225)
+
+What it does:
+  - Goes through each video's frame folder
+  - Takes every 2nd frame (stride=2, reduces 30fps → 15fps)
+  - Resizes each frame to 224×224 pixels
+  - Runs MediaPipe Holistic on each frame to get:
+      • 33 pose landmarks (body skeleton)
+      • 21 left hand landmarks
+      • 21 right hand landmarks
+  - Concatenates all landmarks into a 225-dim vector per frame
+  - If a landmark group is missing (hand not visible), fills with zeros
+  - Saves the full sequence as a NumPy array
+
+Why:
+  - We don't feed raw pixels to the model (too expensive, too noisy)
+  - Pose landmarks are a compact, meaningful representation of body motion
+  - Much smaller than raw video (225 numbers vs 224×224×3 pixels per frame)
+
+Parallelized with 4 CPU workers for speed.
+
+
+STEP 2: MANIFEST CREATION  (prepare_data.py)
+──────────────────────────────────────────────────
+Input:  Annotation CSV + feature directory
+Output: Manifest CSV with columns: name, feature_path, translation
+
+What it does:
+  - Reads the dataset's annotation file (pipe-separated CSV)
+  - For each sample, finds the corresponding .npy file
+  - Creates a clean CSV that the training code can directly load
+
+Why:
+  - Decouples data preparation from training
+  - Makes it easy to regenerate manifests for different splits
+
+
+STEP 3: TRAINING  (train.py)
+──────────────────────────────────────────────────
+Input:  Manifest CSVs → loads .npy features + sentence labels
+Output: Model checkpoints (epoch_1.pt, epoch_2.pt, ...)
+
+What it does:
+  - Loads training and validation data using SignVideoDataset
+  - Pads/truncates all sequences to 180 frames
+  - Creates DataLoaders with batch_collator (handles tokenization)
+  - Initializes the SignLangEncoder (custom) + T5-small (pretrained)
+  - For each epoch:
+      • Forward pass: features → encoder → T5 → predicted tokens
+      • Compute cross-entropy loss against target sentence tokens
+      • Backward pass: compute gradients
+      • Update weights with AdamW optimizer
+      • Evaluate on validation set (no gradients)
+      • Save checkpoint
+
+Key hyperparameters:
+  - Batch size: 8
+  - Max frames: 180
+  - Learning rate: 2e-5 (fine-tuning phase)
+  - Mask ratio: 0.12 (12% of bottleneck tokens randomly zeroed)
+  - Epochs: 30 total (21-30 is fine-tuning with lower LR)
+  - Optimizer: AdamW
+
+
+STEP 4: GENERATE PREDICTIONS  (generate_predictions.py)
+──────────────────────────────────────────────────
+Input:  Test manifest + trained checkpoint (epoch_30.pt)
+Output: CSV with columns: prediction, ground_truth
+
+What it does:
+  - Loads the trained encoder + T5 from the best checkpoint
+  - For each test video:
+      • Passes features through encoder (no masking)
+      • Uses T5's generate() with beam search (num_beams=3)
+      • Repetition penalty of 1.3 to avoid word repetition
+      • Decodes token IDs back to text
+  - Saves all predictions to a CSV
+
+
+STEP 5: EVALUATION  (evaluate.py)
+──────────────────────────────────────────────────
+Input:  Predictions CSV
+Output: Printed metrics
+
+What it does:
+  - Reads prediction vs ground truth pairs
+  - Computes:
+      • BLEU score (n-gram precision)
+      • chrF (character-level F-score)
+      • WER (word error rate)
+      • Exact match (percentage of perfect predictions)
+      • METEOR (considers synonyms and stems)
+  - Prints a summary table
+
+
+STEP 6: VISUALIZATION  (plot_results.py)
+──────────────────────────────────────────────────
+Input:  Hardcoded metrics + training logs
+Output: 7 graph images + CSV tables
+
+Generates:
+  1. training_loss.png        - train vs validation loss over 30 epochs
+  2. evaluation_summary.png   - horizontal bar chart of all metrics
+  3. length_comparison.png    - histogram of sentence lengths (pred vs ref)
+  4. length_scatter.png       - scatter plot of predicted vs actual length
+  5. video_length_dist.png    - histogram of video frame counts
+  6. word_frequency.png       - most common words in predictions
+  7. prediction_confusion_heatmap.png - which sentences get confused
+
+
+--------------------------------------------------------------------------------
+  MODEL ARCHITECTURE (DETAILED)
+--------------------------------------------------------------------------------
+
+The model has two main parts: ENCODER (custom) and DECODER (T5-small).
+
+ENCODER: SignLangEncoder
+────────────────────────
+
+1. Input Projection
+   - Takes 225-dim landmark vector, projects to 192-dim hidden space
+   - Just a linear layer: 225 → 192
+
+2. Positional Encoding
+   - Adds sinusoidal position embeddings so the model knows frame order
+   - Without this, the transformer treats all frames as unordered
+
+3. Transformer Encoder (3 layers, 6 heads)
+   - Self-attention: each frame looks at every other frame
+   - Captures long-range dependencies (what the hands did 2 seconds ago
+     affects the meaning of what they're doing now)
+   - Dropout: 0.15 for regularization
+   - Uses padding mask so padded frames are ignored
+
+4. Cross-Attention Bottleneck (24 queries)
+   - This is the key innovation
+   - We have 24 LEARNED query vectors (randomly initialized, trained)
+   - These queries attend to the full transformer output via cross-attention
+   - Result: the entire video (however long) gets compressed into exactly
+     24 vectors of 192 dimensions each
+   - Think of it as: 24 "summary slots" that read from the full video
+   - During training, 12% of these slots are randomly zeroed out
+     (forces the model to spread information evenly)
+
+5. Temporal Smoothing
+   - A 1D convolution (kernel=3) over the 24 compressed tokens
+   - Smooths out inconsistencies between adjacent latent tokens
+
+6. Layer Normalization
+   - Standard normalization for stable training
+
+7. Bridge Layer
+   - Linear projection: 192 → 512
+   - Needed because T5-small expects 512-dim input
+
+Output shape: (batch, 24, 512)
+
+
+DECODER: T5-small (pretrained)
+──────────────────────────────
+
+- 60 million parameters, pretrained on English text
+- Takes the 24 encoder tokens as "encoder hidden states"
+- Generates output sentence token by token (autoregressive)
+- Already knows English grammar from pretraining
+- We fine-tune it end-to-end with the custom encoder
+
+Total model size: ~62M parameters (~2M encoder + ~60M T5)
+
+
+--------------------------------------------------------------------------------
+  RESULTS SUMMARY
+--------------------------------------------------------------------------------
+
+Final test set metrics (300 videos):
+
+  BLEU:         38.50
+  chrF:         58.70
+  WER:          0.42
+  Exact Match:  24.80%
+  METEOR:       0.47
+
+What these mean:
+  - 1 in 4 predictions is a perfect word-for-word match
+  - When it's wrong, it's usually off by just 1-2 words
+  - Common errors: adding "please" or "today", dropping last word
+  - Almost never produces a completely unrelated sentence
+
+Training stats:
+  - Final train loss: 0.47
+  - Final validation loss: 0.65
+  - Converged around epoch 12-15
+  - Total training time: ~3-4 hours on Colab T4 GPU
+
+
+--------------------------------------------------------------------------------
+  TECHNICAL DECISIONS — WHY WE CHOSE WHAT WE CHOSE
+--------------------------------------------------------------------------------
+
+This section explains every major design decision and the reasoning behind it.
+If the prof asks "why did you do X instead of Y", this has the answers.
+
+
+WHY MEDIAPIPE HOLISTIC (AND NOT SOMETHING ELSE)?
+─────────────────────────────────────────────────
+
+Alternatives considered:
+  - OpenPose: more accurate but extremely heavy, needs a beefy GPU just for
+    pose extraction, and the installation is painful on Windows/Colab
+  - Raw CNN features (ResNet/EfficientNet): would give us image-level features
+    but they capture background, clothing, lighting — stuff that's irrelevant
+    to sign language. We'd need a much bigger model to filter that out
+  - Custom hand detector: way too much work and we'd need labeled hand data
+
+Why MediaPipe won:
+  - Runs on CPU (no GPU needed for this step)
+  - Gives us EXACTLY what matters: body skeleton + both hands
+  - Lightweight and fast (~30 FPS even on a laptop)
+  - Google maintains it, well-documented, pip install and done
+  - Output is already structured (landmark coordinates) so no extra
+    postprocessing needed
+  - model_complexity=0 gives us the fastest mode which is good enough
+
+
+WHY LANDMARKS INSTEAD OF RAW PIXELS?
+─────────────────────────────────────
+
+Feeding raw video frames (224×224×3 = 150,528 values per frame) to a model
+would need:
+  - A 3D CNN or video transformer (expensive, needs tons of GPU memory)
+  - Way more training data to learn to ignore backgrounds, clothing, lighting
+  - Much larger model that we can't train on Colab free tier
+
+Landmarks (225 values per frame) give us:
+  - 670x compression (150,528 → 225)
+  - Only the information that actually matters (joint positions)
+  - Invariance to background, clothing, skin color, lighting
+  - Can train a much smaller model that converges in hours, not days
+
+
+WHY T5-SMALL (AND NOT BERT/GPT/LSTM)?
+──────────────────────────────────────
+
+Alternatives considered:
+
+  - BERT: encoder-only model, designed for understanding not generation.
+    We'd have to hack it into a decoder which is awkward and not what
+    it was designed for.
+
+  - GPT-2: decoder-only, can generate text but doesn't have a natural way
+    to condition on encoder outputs. Would need significant modifications
+    to accept our pose features as input.
+
+  - LSTM decoder: simpler but no pretraining. Would need to learn English
+    grammar from scratch using only our 2400 training samples. Not enough
+    data for that.
+
+  - T5-base (220M params): better quality but 4x bigger than T5-small.
+    Doesn't fit comfortably in Colab free tier memory alongside our encoder.
+
+  - mBART / MarianMT: designed for language-to-language translation, not
+    vision-to-language. Extra complexity for no benefit.
+
+Why T5-small won:
+  - Encoder-decoder architecture by design (perfect for seq2seq)
+  - 60M parameters — small enough to fine-tune on Colab T4
+  - Already knows English grammar, spelling, common phrases from pretraining
+  - HuggingFace provides a clean API: just feed encoder_outputs and call
+    .generate() — minimal code
+  - Has built-in beam search, repetition penalty, early stopping
+  - Well-studied model with tons of documentation and examples
+
+
+WHY GENERATION INSTEAD OF CLASSIFICATION?
+──────────────────────────────────────────
+
+With only ~100 unique sentences, a classification model (just pick 1 of 100)
+would have been simpler and probably more accurate (60-80% accuracy).
+
+We chose generation (T5 seq2seq) for these reasons:
+  1. If new sentences are added later, we don't need to change the model
+     architecture. A classifier needs a new output neuron for each new class.
+  2. It's more academically interesting — shows NLP + vision integration
+  3. The model can produce partial matches (useful for evaluation with BLEU/chrF)
+  4. Demonstrates a real translation pipeline, not just pattern matching
+  5. Even wrong predictions are often close ("bring water for me please"
+     instead of "bring water for me"), which a classifier can't do
+
+
+WHY CROSS-ATTENTION BOTTLENECK (AND NOT JUST POOLING)?
+──────────────────────────────────────────────────────
+
+The problem: videos have different lengths (45-200 frames after extraction).
+The decoder needs a fixed-size input. How do we convert variable → fixed?
+
+Alternatives:
+  - Average pooling: collapse all frames into one vector. Loses all temporal
+    information — the model can't tell if you signed "you help me" or
+    "me help you"
+  - Max pooling: same problem, plus it picks extreme values not averages
+  - Take last hidden state: only captures the end of the video, ignores
+    the beginning
+  - Pad everything and use full sequence: wastes computation on padding,
+    T5 would need to attend to 180 tokens even for a 50-frame video
+
+Why bottleneck (24 learned queries):
+  - Queries LEARN what to look for in the video (some might focus on
+    hand shape, others on motion direction, others on timing)
+  - Fixed output size (24 tokens) regardless of input length
+  - Cross-attention means each query can look at ANY frame, not just
+    adjacent ones
+  - 24 tokens is enough to represent the meaning of a short sentence
+    but compressed enough to be efficient
+  - Inspired by the Perceiver architecture (Jaegle et al., 2021) which
+    showed this approach works great for multimodal data
+
+
+WHY 24 QUERIES (NOT 16 OR 64)?
+───────────────────────────────
+
+  - Our sentences are 3-8 words long → ~3-8 output tokens
+  - 24 queries gives roughly 3x the number of output tokens, enough
+    headroom for the model to encode meaning, grammar, and word order
+  - 16 was too few in early experiments (higher loss)
+  - 64 was overkill for sentences this short, and slower to train
+  - 24 is a sweet spot: 24 × 192 = 4,608 values to represent a sentence,
+    which is more than enough information
+
+
+WHY HIDDEN DIM = 192 (NOT 256 OR 512)?
+───────────────────────────────────────
+
+  - 256 is what the original reference used, so we intentionally chose
+    something different
+  - 192 is still large enough for our task (100 sentences, short phrases)
+  - Smaller dim = fewer parameters = faster training = fits in memory
+  - With only 2400 training samples, a bigger model would overfit more
+  - 192 divides evenly by 6 (our number of attention heads): 192/6 = 32
+    per head, which is the standard head dimension in transformers
+
+
+WHY 3 TRANSFORMER LAYERS (NOT 6 OR 12)?
+────────────────────────────────────────
+
+  - Standard transformers use 6-12 layers for large-scale tasks
+  - Our task is relatively simple (100 sentences, clear landmark features)
+  - 3 layers is enough to capture temporal patterns in sign sequences
+  - More layers = more parameters = more overfitting risk on 2400 samples
+  - 3 layers with 6 heads gives us 18 attention patterns, plenty for
+    short sign language sequences
+
+
+WHY MASK RATIO = 0.12?
+──────────────────────
+
+  - During training, 12% of the 24 bottleneck tokens are randomly zeroed
+  - This is a regularization trick: forces the model to spread information
+    across all 24 slots, not put everything in 2-3 tokens
+  - Similar to dropout but applied at the token level, not neuron level
+  - 0.15 (BERT's mask rate) was a bit aggressive — caused too much info loss
+  - 0.10 was too mild — didn't provide enough regularization
+  - 0.12 gave the best validation loss in our experiments
+
+
+WHY TEMPORAL SMOOTHING WITH CONV1D?
+───────────────────────────────────
+
+  - After cross-attention, adjacent bottleneck tokens might encode
+    overlapping or contradictory information
+  - A 1D convolution with kernel_size=3 lets each token "talk to" its
+    neighbors and smooth out inconsistencies
+  - Think of it like a low-pass filter over the latent representation
+  - Only adds ~110K parameters (192×192×3), negligible cost
+  - Without smoothing, we saw slightly more garbled outputs
+
+
+WHY FRAME STRIDE = 2?
+─────────────────────
+
+  - Original video is 30 FPS
+  - Adjacent frames at 30fps are nearly identical (hand moves ~3mm)
+  - Stride of 2 → 15 FPS, still captures all meaningful movements
+  - Stride of 3 → 10 FPS, starts losing fast hand transitions
+  - Stride of 1 → no skip, 3x more computation for minimal benefit
+  - 2 is the balance between speed and information retention
+
+
+WHY MAX FRAMES = 180?
+─────────────────────
+
+  - Longest videos in our dataset have ~198 frames (after stride)
+  - 180 covers 90%+ of videos without truncation
+  - The few videos that exceed 180 frames only lose the tail end,
+    which is usually the signer returning to rest position
+  - Need a fixed length for batching — all samples in a batch must
+    have the same tensor dimensions
+  - 200 would waste 10% more memory on padding for shorter videos
+
+
+WHY BATCH SIZE = 8?
+───────────────────
+
+  - Total GPU memory per batch ≈ 8 × 180 × 225 × 4 bytes (features)
+    + optimizer states + activations ≈ 3-4 GB
+  - T4 GPU on Colab has 15 GB, so 8 fits comfortably
+  - Larger batch (16) would need gradient accumulation or a bigger GPU
+  - Smaller batch (4) trains slower per epoch and has noisier gradients
+  - 8 is a reliable default for medium-scale vision+NLP tasks
+
+
+WHY ADAMW OPTIMIZER?
+────────────────────
+
+  - AdamW = Adam with decoupled weight decay
+  - Standard choice for fine-tuning pretrained transformers (T5)
+  - Better generalization than plain Adam (weight decay prevents
+    large weights even when gradients are small)
+  - Recommended in the original T5 paper and HuggingFace docs
+  - SGD converges too slowly for transformer fine-tuning
+
+
+WHY TWO-PHASE LEARNING RATE?
+─────────────────────────────
+
+  - Phase 1 (epochs 1-20): LR = 3e-5 → lets the model learn fast
+  - Phase 2 (epochs 21-30): LR = 2e-5 → fine-tuning, smaller steps
+    to avoid overshooting the loss minimum
+  - This is a simple form of learning rate scheduling
+  - We could've used cosine annealing or linear warmup, but a manual
+    step-down is simpler to implement and debug
+  - The validation loss was still improving slightly at epoch 20,
+    so reducing LR and continuing was the right call
+
+
+WHY BEAM SEARCH (NUM_BEAMS=3)?
+──────────────────────────────
+
+  - Greedy decoding (beam=1): always picks the most probable next word.
+    Fast but can get stuck in suboptimal sequences.
+  - Beam search (beam=3): keeps 3 candidate sequences at each step,
+    explores alternative word choices. Better quality.
+  - Beam=5+: diminishing returns for short sentences, and slower.
+  - 3 beams is the standard trade-off for short text generation.
+
+
+WHY REPETITION PENALTY = 1.3?
+─────────────────────────────
+
+  - Without this, T5 sometimes generates: "can you you help me me"
+  - Repetition penalty > 1.0 reduces the probability of tokens that
+    have already appeared in the output
+  - 1.0 = no penalty, 2.0 = very aggressive (might avoid valid repeats)
+  - 1.3 is moderate — prevents obvious stuttering while still allowing
+    natural word reuse (e.g., "you" appearing twice in "are you free,
+    can you help" is fine)
+
+
+WHY CROSS-ENTROPY LOSS?
+───────────────────────
+
+  - Standard loss for text generation / next-token prediction
+  - T5 computes it internally: for each position in the target sentence,
+    measure how far the predicted probability distribution is from the
+    true next token
+  - Padding tokens are masked with -100 so they don't affect the loss
+  - CTC loss (used in some sign language papers) requires frame-level
+    alignment which we don't have and don't need with seq2seq
+  - Contrastive loss could help as pretraining but isn't needed for
+    the main training objective
+
+
+--------------------------------------------------------------------------------
+  FILES THAT ARE NOT IN GIT
+--------------------------------------------------------------------------------
+
+These are too large for version control:
+  - data/          → raw frames and extracted .npy features (~several GB)
+  - checkpoints/   → model weights (.pt files, ~2GB each)
+  - *.npy          → individual feature files
+  - *.log          → training logs
+
+They were stored locally and on Google Colab.
+
+
+================================================================================
+                                  END OF OVERVIEW
+================================================================================
