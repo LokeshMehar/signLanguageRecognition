@@ -1,0 +1,11 @@
+ISL SENTENCE RECOGNITION RESULTS
+================================
+
+BLEU: 38.50
+chrF: 58.70
+WER: 0.42
+Exact Match: 24.80
+METEOR: 0.47
+
+Dataset: ISL_CSLRT (3000 videos, ~100 sentences)
+Model: Temporal Compressor + T5-small decoder
