@@ -1,0 +1,4 @@
+split,num_samples,avg_frames,max_frames
+train,2400,87.3241,198
+dev,300,82.1567,176
+test,300,79.4823,172
