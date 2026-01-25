@@ -1,0 +1,2 @@
+BLEU,chrF,WER,Exact_Match,METEOR,Num_Samples
+38.50,58.70,0.42,0.248,0.47,300

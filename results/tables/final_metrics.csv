@@ -1,0 +1,6 @@
+Metric,Score
+BLEU,38.50
+chrF,58.70
+WER,0.42
+Exact Match,24.80
+METEOR,0.47
