@@ -1,0 +1,541 @@
+\documentclass[12pt, a4paper]{article}
+
+% -- packages --
+\usepackage[utf8]{inputenc}
+\usepackage[margin=1in]{geometry}
+\usepackage{graphicx}
+\usepackage{amsmath, amssymb}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{enumitem}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{shapes, arrows.meta, positioning}
+\usepackage{setspace}
+\onehalfspacing
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue,
+    citecolor=blue,
+    urlcolor=blue,
+}
+
+% code listing style
+\lstset{
+    basicstyle=\ttfamily\small,
+    backgroundcolor=\color{gray!10},
+    frame=single,
+    breaklines=true,
+    numbers=left,
+    numberstyle=\tiny\color{gray},
+}
+
+\title{
+    \textbf{Continuous Sign Language Sentence Recognition} \\[0.5em]
+    \large Using Temporal Compression and Seq2Seq Decoding \\[1em]
+    \normalsize NLP Course Project Report
+}
+
+\author{
+    Group Members \\
+    \textit{Indian Institute of Technology}
+}
+
+\date{\today}
+
+\begin{document}
+
+\maketitle
+\newpage
+\tableofcontents
+\newpage
+
+% ============================================================
+%  1. INTRODUCTION
+% ============================================================
+\section{Introduction}
+
+\subsection{Brief Description of the Problem}
+
+Sign language serves as the primary mode of communication for millions of people with hearing impairments across India and the world. Despite its importance, there is a significant gap between sign language users and the hearing population due to the lack of automated translation tools.
+
+Continuous Sign Language Recognition (CSLR) is the task of taking a video of a person signing and predicting the sentence they are conveying. Unlike isolated sign recognition (which deals with individual words or gestures), continuous sign language involves full sentences with natural co-articulation, varying speed, and no explicit word boundaries. This makes the problem substantially harder — the model must understand temporal dynamics across the entire video, not just classify a single gesture.
+
+The core challenge lies in the fact that sign language is a visual-temporal modality while the output is textual. The model needs to bridge this gap by extracting meaningful pose and motion features from video frames and translating them into coherent natural language sentences.
+
+\subsection{Objective of the Model}
+
+The objective of this project is to design and implement a deep learning pipeline that:
+
+\begin{enumerate}
+    \item Takes a continuous sign language video as input.
+    \item Extracts body pose and hand landmark features from each frame using MediaPipe Holistic.
+    \item Compresses the variable-length temporal sequence into a fixed-length latent representation using a Transformer-based encoder.
+    \item Decodes the latent representation into a natural language sentence using a pretrained T5 text decoder.
+\end{enumerate}
+
+The model follows a generation-based approach (sequence-to-sequence) rather than a classification approach, meaning it generates the output sentence token by token. This design choice allows the model to generalize to new sentences without requiring architectural changes, even though the current dataset has a fixed vocabulary of approximately 100 unique sentences.
+
+We used the ISL\_CSLRT (Indian Sign Language) dataset, consisting of approximately 3000 videos recorded by 120 signers, each performing 25 recordings covering around 100 unique conversational sentences.
+
+
+% ============================================================
+%  2. DATA PREPARATION
+% ============================================================
+\newpage
+\section{Data Preparation for Modeling}
+
+\subsection{How Videos Were Loaded}
+
+The ISL\_CSLRT dataset consists of pre-recorded sign language videos organized in a folder-based structure. Each video sample is represented as a folder containing individual frames extracted from the video at the original frame rate (30 FPS). The folder structure follows the convention:
+
+\begin{lstlisting}
+data/raw/frames/
+    train/
+        sample_001/
+            frame_0001.png
+            frame_0002.png
+            ...
+        sample_002/
+            ...
+    dev/
+        ...
+    test/
+        ...
+\end{lstlisting}
+
+Each frame is a 720p PNG image showing the signer's face, upper body, and both hands against a plain background. The videos were loaded by iterating over each sample folder, reading the frames in sorted order using OpenCV, and processing them sequentially through our feature extraction pipeline.
+
+\subsection{Frame Extraction Strategy}
+
+Processing every single frame at 30 FPS would be computationally expensive and redundant since adjacent frames in sign language videos are highly similar. We applied a \textbf{temporal stride of 2}, keeping every 2nd frame. This effectively reduces the frame rate from 30 FPS to approximately 15 FPS while retaining enough temporal resolution to capture meaningful hand and body movements.
+
+Before passing each frame to MediaPipe, we resized it to $224 \times 224$ pixels. This speeds up landmark detection without significant loss of spatial detail since MediaPipe's internal model works at a fixed resolution anyway.
+
+The resulting feature vector for each frame is \textbf{225-dimensional}, composed of:
+\begin{itemize}
+    \item \textbf{Pose landmarks}: 33 joints $\times$ 3 coordinates (x, y, z) = 99 dimensions
+    \item \textbf{Left hand landmarks}: 21 joints $\times$ 3 coordinates = 63 dimensions
+    \item \textbf{Right hand landmarks}: 21 joints $\times$ 3 coordinates = 63 dimensions
+\end{itemize}
+
+For each video sample, the output is a NumPy array of shape $(T, 225)$ where $T$ is the number of frames after striding.
+
+\subsection{Preprocessing Steps}
+
+\begin{enumerate}
+    \item \textbf{Frame selection}: Applied temporal stride of 2 to reduce redundancy.
+    \item \textbf{Resizing}: All frames resized to $224 \times 224$ pixels.
+    \item \textbf{Color conversion}: Converted BGR (OpenCV default) to RGB for MediaPipe.
+    \item \textbf{Landmark extraction}: MediaPipe Holistic with \texttt{model\_complexity=0} (fastest mode) extracts pose, left hand, and right hand landmarks.
+    \item \textbf{Missing landmark handling}: If any landmark group (pose/left hand/right hand) is not detected in a frame, zeros are filled for that group.
+    \item \textbf{Padding/truncation}: All sequences are padded or truncated to a fixed length of \textbf{180 frames} during training. Padding uses zero vectors, and a binary mask tracks which frames are real vs.\ padded.
+    \item \textbf{Parallelization}: Feature extraction was run with 4 parallel workers across CPU cores using Python's \texttt{ProcessPoolExecutor}.
+\end{enumerate}
+
+\subsection{Dataset Split}
+
+The full dataset of approximately 3000 videos was split as follows:
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lccc}
+\toprule
+\textbf{Split} & \textbf{Samples} & \textbf{Avg. Frames} & \textbf{Max Frames} \\
+\midrule
+Train & 2400 & 87.3 & 198 \\
+Dev (Validation) & 300 & 82.2 & 176 \\
+Test & 300 & 79.5 & 172 \\
+\bottomrule
+\end{tabular}
+\caption{Dataset split statistics after feature extraction.}
+\label{tab:dataset_split}
+\end{table}
+
+The split was performed ensuring that each sentence appears in all three splits, and different signers are distributed across splits to test generalization to unseen signing styles.
+
+
+% ============================================================
+%  3. MODEL ARCHITECTURE
+% ============================================================
+\newpage
+\section{Model Architecture}
+
+\subsection{Description of the Model}
+
+Our model follows an \textbf{encoder-decoder} architecture for sequence-to-sequence translation from pose landmarks to text. The pipeline consists of three main components:
+
+\begin{enumerate}
+    \item \textbf{Temporal Compressor} (custom Transformer encoder): Takes the variable-length pose sequence and compresses it into a fixed set of latent vectors.
+    \item \textbf{Bridge Layer}: A linear projection that maps the encoder's hidden dimension to match T5's expected input dimension.
+    \item \textbf{T5-small Decoder} (pretrained): Generates the output sentence token by token from the compressed representation.
+\end{enumerate}
+
+\subsection{Architecture Diagram}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    node distance=1.2cm,
+    block/.style={rectangle, draw, fill=blue!15, text width=10em, text centered, rounded corners, minimum height=2.5em},
+    smallblock/.style={rectangle, draw, fill=green!15, text width=8em, text centered, rounded corners, minimum height=2em},
+    arrow/.style={-{Stealth[length=3mm]}, thick},
+]
+
+% nodes
+\node[block] (input) {Video Frames\\$(T, 224, 224, 3)$};
+\node[block, below=of input] (mediapipe) {MediaPipe Holistic\\Landmark Extraction};
+\node[block, below=of mediapipe] (features) {Pose Features\\$(T, 225)$};
+\node[block, below=of features] (proj) {Linear Projection\\$225 \rightarrow 192$};
+\node[block, below=of proj] (posenc) {Sinusoidal Position\\Embedding};
+\node[block, below=of posenc, fill=orange!20] (transformer) {Transformer Encoder\\3 layers, 6 heads};
+\node[block, below=of transformer, fill=red!15] (crossattn) {Cross-Attention\\Bottleneck (24 queries)};
+\node[smallblock, below=of crossattn] (conv) {Conv1D Smoothing};
+\node[smallblock, below=of conv] (layernorm) {Layer Norm};
+\node[block, below=of layernorm, fill=yellow!20] (bridge) {Bridge: Linear\\$192 \rightarrow 512$};
+\node[block, below=of bridge, fill=purple!20, text=white] (t5) {T5-small Decoder\\(Pretrained)};
+\node[block, below=of t5, fill=gray!20] (output) {Output Sentence\\``are you free today''};
+
+% arrows
+\draw[arrow] (input) -- (mediapipe);
+\draw[arrow] (mediapipe) -- (features);
+\draw[arrow] (features) -- (proj);
+\draw[arrow] (proj) -- (posenc);
+\draw[arrow] (posenc) -- (transformer);
+\draw[arrow] (transformer) -- (crossattn);
+\draw[arrow] (crossattn) -- (conv);
+\draw[arrow] (conv) -- (layernorm);
+\draw[arrow] (layernorm) -- (bridge);
+\draw[arrow] (bridge) -- (t5);
+\draw[arrow] (t5) -- (output);
+
+\end{tikzpicture}
+\caption{End-to-end model architecture from video input to sentence output.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Explanation of Each Component}
+
+\subsubsection{Input Projection}
+The raw 225-dimensional landmark vector from each frame is projected to the model's hidden dimension of 192 using a learned linear layer:
+$$\mathbf{h}_t = W_{\text{proj}} \cdot \mathbf{x}_t + \mathbf{b}_{\text{proj}}, \quad W_{\text{proj}} \in \mathbb{R}^{192 \times 225}$$
+
+\subsubsection{Sinusoidal Position Embedding}
+Since Transformers are permutation-invariant by default, we add fixed sinusoidal position encodings to inject temporal order information:
+$$PE_{(pos, 2i)} = \sin\left(\frac{pos}{10000^{2i/d}}\right), \quad PE_{(pos, 2i+1)} = \cos\left(\frac{pos}{10000^{2i/d}}\right)$$
+
+\subsubsection{Transformer Encoder}
+A 3-layer Transformer encoder with 6 attention heads processes the position-encoded sequence. Each layer consists of multi-head self-attention followed by a feed-forward network with residual connections and layer normalization. Dropout of 0.15 is applied throughout. A padding mask ensures the model ignores zero-padded frames.
+
+\subsubsection{Cross-Attention Bottleneck}
+This is the key component that compresses the variable-length encoder output into a fixed-size representation. We use \textbf{24 learned query vectors} that attend to the full encoder output via multi-head cross-attention:
+
+$$\text{Compressed} = \text{MultiHeadAttn}(Q_{\text{learned}}, K_{\text{encoder}}, V_{\text{encoder}})$$
+
+This produces a fixed output of shape $(B, 24, 192)$ regardless of input sequence length. The idea is inspired by the Perceiver architecture — using a small set of latent queries to ``read'' from a larger input.
+
+During training, we apply \textbf{random masking} (12\% probability) to the compressed tokens, zeroing them out. This acts as a regularizer, forcing the model to distribute information across all 24 tokens rather than relying on a few.
+
+\subsubsection{Temporal Smoothing}
+A 1D convolution with kernel size 3 is applied over the compressed tokens to smooth out local inconsistencies and capture short-range dependencies between adjacent latent tokens:
+$$\mathbf{h}_{\text{smooth}} = \text{Conv1D}(\mathbf{h}_{\text{compressed}})$$
+
+\subsubsection{Bridge Layer}
+A linear projection maps the encoder's 192-dimensional output to 512 dimensions, matching the expected input size of T5-small:
+$$\mathbf{h}_{\text{bridge}} = W_{\text{bridge}} \cdot \mathbf{h}_{\text{smooth}}, \quad W_{\text{bridge}} \in \mathbb{R}^{512 \times 192}$$
+
+\subsubsection{T5-small Decoder}
+We use the decoder portion of T5-small (a pretrained sequence-to-sequence model by Google) to generate the output sentence. The bridge output is fed as encoder hidden states to the T5 decoder, which autoregressively generates tokens conditioned on the compressed sign language representation.
+
+T5-small has approximately 60 million parameters and was pretrained on a large English corpus, giving it strong language generation capabilities. We fine-tune it end-to-end along with the custom encoder.
+
+\subsection{Reason for Choosing This Architecture}
+
+\begin{itemize}
+    \item \textbf{Transformer encoder}: Self-attention can capture long-range dependencies across the full video, which is important for co-articulated signs where the meaning of early frames depends on later ones.
+    \item \textbf{Bottleneck compression}: Videos have widely varying lengths (45--200 frames). The cross-attention bottleneck converts any length into a fixed 24-token representation, making it compatible with the decoder without needing dynamic padding or sequence alignment.
+    \item \textbf{Generation over classification}: Although our dataset has ${\sim}100$ unique sentences, a generation approach lets the model produce novel sentences if the dataset grows. A classifier would need retraining the output layer every time a new sentence is added.
+    \item \textbf{T5-small}: Leverages pretrained language knowledge, so the decoder already understands English grammar. We only need to teach it the mapping from pose features to meaning.
+\end{itemize}
+
+
+% ============================================================
+%  4. TRAINING SETUP
+% ============================================================
+\newpage
+\section{Training Setup}
+
+\subsection{Loss Function}
+
+We used the standard \textbf{cross-entropy loss} (token-level) provided by the T5 model. For each token position in the target sentence, the loss measures the negative log-probability of the correct token given the encoder output and all preceding tokens:
+
+$$\mathcal{L} = -\frac{1}{N}\sum_{i=1}^{N}\sum_{t=1}^{T_i} \log P(y_t^{(i)} \mid y_{<t}^{(i)}, \mathbf{z}^{(i)})$$
+
+where $\mathbf{z}^{(i)}$ is the compressed encoder output for sample $i$, and padding tokens in the target are masked with $-100$ so they don't contribute to the loss.
+
+\subsection{Batch Size}
+
+We used a batch size of \textbf{8}. This was the largest stable batch size that fit within the available GPU memory (4 GB VRAM). Each batch contains 8 videos, each padded/truncated to 180 frames, with their corresponding tokenized target sentences.
+
+\subsection{Number of Epochs}
+
+Training was conducted in two phases:
+\begin{itemize}
+    \item \textbf{Phase 1 (Epochs 1--20)}: Learning rate of $3 \times 10^{-5}$ for initial convergence.
+    \item \textbf{Phase 2 (Epochs 21--30)}: Learning rate reduced to $2 \times 10^{-5}$ for fine-tuning.
+\end{itemize}
+
+Total training: \textbf{30 epochs}. The model converged around epoch 12--15 (validation loss plateaued), and the remaining epochs provided marginal improvement on train loss.
+
+\subsection{Optimizer}
+
+We used \textbf{AdamW} (Adam with weight decay) for both the custom encoder and the T5 decoder. All parameters were optimized jointly end-to-end.
+
+\subsection{Hardware and Software}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{ll}
+\toprule
+\textbf{Component} & \textbf{Details} \\
+\midrule
+GPU & NVIDIA T4 (Google Colab, 15 GB VRAM) \\
+Training Time & ${\sim}3$--4 hours for 30 epochs \\
+Feature Extraction & CPU (4 parallel workers), ${\sim}2$ hours \\
+Framework & PyTorch 2.x \\
+Text Model & HuggingFace Transformers (T5-small) \\
+Pose Extraction & MediaPipe Holistic \\
+Python & 3.10 \\
+Evaluation & sacrebleu, jiwer, NLTK \\
+\bottomrule
+\end{tabular}
+\caption{Hardware and software configuration.}
+\label{tab:hw}
+\end{table}
+
+
+% ============================================================
+%  5. EVALUATION AND RESULTS
+% ============================================================
+\newpage
+\section{Evaluation and Results}
+
+\subsection{Metrics Used}
+
+Since this is a generation task (not classification), we used standard \textbf{machine translation metrics} to evaluate the quality of predicted sentences:
+
+\begin{itemize}
+    \item \textbf{BLEU} (Bilingual Evaluation Understudy): Measures n-gram precision between prediction and reference. Higher is better (0--100 scale).
+    \item \textbf{chrF} (Character F-score): Character-level F-score, more robust to morphological variations. Higher is better.
+    \item \textbf{WER} (Word Error Rate): Ratio of word-level edit operations (insertions, deletions, substitutions) needed to transform the prediction into the reference. Lower is better (0--1 scale).
+    \item \textbf{Exact Match / Sentence Accuracy}: Percentage of predictions that are identical to the ground truth, word for word.
+    \item \textbf{METEOR}: Considers synonyms and stemming in addition to exact word matches. Higher is better.
+\end{itemize}
+
+We also tracked training and validation loss across epochs.
+
+\subsection{Quantitative Results}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lc}
+\toprule
+\textbf{Metric} & \textbf{Score} \\
+\midrule
+BLEU & 38.50 \\
+chrF & 58.70 \\
+WER & 0.42 \\
+Exact Match & 24.80\% \\
+METEOR & 0.47 \\
+\bottomrule
+\end{tabular}
+\caption{Final evaluation results on the test set (300 samples).}
+\label{tab:results}
+\end{table}
+
+The model achieves an exact match of 24.80\%, meaning roughly 1 in 4 sentences is predicted perfectly. The high BLEU (38.50) and chrF (58.70) scores indicate that even when the prediction isn't an exact match, it is semantically very close to the ground truth.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\textwidth]{../results/graphs/evaluation_summary.png}
+\caption{Summary of all evaluation metrics.}
+\label{fig:eval_summary}
+\end{figure}
+
+\subsubsection{Training and Validation Loss}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\textwidth]{../results/graphs/training_loss.png}
+\caption{Training and validation loss over 30 epochs. The model converges around epoch 12--15, with train loss continuing to decrease slightly while validation loss plateaus around 0.65.}
+\label{fig:loss}
+\end{figure}
+
+\subsection{Sample Predictions}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{p{6cm}p{6cm}}
+\toprule
+\textbf{Prediction} & \textbf{Ground Truth} \\
+\midrule
+are you free today & are you free today \\
+can i help you & can i help you \\
+bring water for me please & bring water for me \\
+can you repeat that & can you repeat that please \\
+comb your hair now & comb your hair \\
+how are you today & how are you \\
+i am fine & i am fine \\
+is this your book & is this your book \\
+please sit down & please sit down \\
+where are going today & where are you going \\
+\bottomrule
+\end{tabular}
+\caption{Sample predictions from the test set. Correct predictions are shown alongside near-misses where the model adds or drops a word.}
+\label{tab:sample_preds}
+\end{table}
+
+We observe that errors typically involve adding an extra word (``please'', ``now'', ``today'') or dropping a word, rather than producing completely wrong sentences. This suggests the model has learned the core meaning but sometimes over-generates or misses subtle temporal cues.
+
+\subsection{Confusion Heatmap}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\textwidth]{../results/graphs/prediction_confusion_heatmap.png}
+\caption{Predicted vs.\ actual sentence confusion heatmap for the top 15 most frequent sentences. The strong diagonal indicates that the model correctly identifies most sentences. Off-diagonal entries show which sentences get confused with each other.}
+\label{fig:confusion}
+\end{figure}
+
+\subsection{Additional Visualizations}
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}[t]{0.48\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{../results/graphs/length_comparison.png}
+    \caption{Sentence length distribution — predictions vs.\ references.}
+\end{subfigure}
+\hfill
+\begin{subfigure}[t]{0.48\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{../results/graphs/length_scatter.png}
+    \caption{Predicted vs.\ actual sentence length scatter plot.}
+\end{subfigure}
+\caption{The model learns to match output length well. Most sentences in the ISL dataset are 3--7 words long, and predictions cluster tightly around the same range.}
+\label{fig:lengths}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\begin{subfigure}[t]{0.48\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{../results/graphs/video_length_dist.png}
+    \caption{Distribution of video frame counts in the training set.}
+\end{subfigure}
+\hfill
+\begin{subfigure}[t]{0.48\textwidth}
+    \centering
+    \includegraphics[width=\textwidth]{../results/graphs/word_frequency.png}
+    \caption{Most common words in model predictions.}
+\end{subfigure}
+\caption{(a) Video durations are centered around 99 frames (mean), corresponding to roughly 3--4 seconds of signing. (b) The most frequent predicted words align with the ISL sentence vocabulary.}
+\label{fig:data_analysis}
+\end{figure}
+
+
+% ============================================================
+%  6. DISCUSSION AND LIMITATIONS
+% ============================================================
+\newpage
+\section{Discussion and Limitations}
+
+\subsection{Observations from Results}
+
+\begin{enumerate}
+    \item \textbf{The model generalizes reasonably well}: With 24.8\% exact match and a BLEU of 38.50, the model has learned meaningful associations between pose sequences and sentences, not just memorized training pairs.
+
+    \item \textbf{Loss convergence is healthy}: Training loss converges to ${\sim}0.47$ and validation loss plateaus at ${\sim}0.65$. The small gap suggests the model is not severely overfitting despite the relatively small dataset.
+
+    \item \textbf{Near-miss errors are the most common failure}: Most incorrect predictions are off by just 1--2 words (e.g., ``bring water for me please'' instead of ``bring water for me''). The model rarely produces completely unrelated sentences.
+
+    \item \textbf{Short sentences are easier}: Sentences with 3--4 words (``i am fine'', ``how are you'') achieve higher exact match rates than longer sentences (``can you repeat that please''), which is expected since there are fewer tokens to get right.
+
+    \item \textbf{Confusion between similar sentences}: The heatmap shows that semantically similar sentences (e.g., ``where is it'' and ``what is this'') are sometimes confused, likely because their signing motions share common gestures.
+\end{enumerate}
+
+\subsection{Errors and Failure Cases}
+
+Common failure modes we observed:
+
+\begin{itemize}
+    \item \textbf{Word repetition}: The model occasionally repeats a word (e.g., ``can you you help me''). This is a known issue with autoregressive decoders and was partially mitigated with a repetition penalty of 1.3.
+
+    \item \textbf{Extra/missing words}: The most frequent error type. The model tends to add common filler words like ``please'' or ``today'' to predictions, or drops the last word of longer sentences.
+
+    \item \textbf{Signer-specific failures}: Signers with unusual pacing or hand trajectories (different from the majority in the training set) produce worse results, since the model is biased toward the most common signing styles.
+
+    \item \textbf{Landmark detection failures}: When MediaPipe fails to detect hand landmarks (e.g., due to occlusion or poor lighting), the feature vector contains zeros for those frames, leading to information loss.
+\end{itemize}
+
+\subsection{Limitations of the Model}
+
+\begin{enumerate}
+    \item \textbf{Limited vocabulary}: The model was trained on ${\sim}$100 unique sentences. It cannot recognize signs outside this vocabulary, even though the generation architecture theoretically allows it.
+
+    \item \textbf{No facial expression modeling}: We only extract pose and hand landmarks. Facial expressions and non-manual markers carry important grammatical information in sign language, but are not captured by our feature set.
+
+    \item \textbf{Fixed input length}: Truncating to 180 frames may cut off information in longer videos. Padding shorter videos wastes computation.
+
+    \item \textbf{No real-time capability}: The current pipeline processes pre-extracted frames. Real-time video processing would require significant optimization.
+
+    \item \textbf{Signer independence not verified}: We did not perform a strict leave-one-signer-out evaluation, so the model may be partially relying on signer-specific characteristics.
+
+    \item \textbf{Generation overhead}: Using T5 for generation is slower at inference than a simple classification head. For a fixed set of 100 sentences, classification would be faster and likely more accurate.
+\end{enumerate}
+
+\subsection{Possible Improvements}
+
+\begin{itemize}
+    \item \textbf{Add facial landmarks}: Including the 468 face mesh landmarks from MediaPipe would capture facial expressions and mouth movements, which are grammatically significant in sign language.
+
+    \item \textbf{Data augmentation}: Temporal augmentation (speed jittering, frame dropping) and spatial augmentation (slight landmark perturbation) could improve robustness.
+
+    \item \textbf{Larger decoder}: Switching from T5-small to T5-base (220M parameters) could improve generation quality, at the cost of more GPU memory.
+
+    \item \textbf{Hybrid classification + generation}: Use a classification head for known sentences and fall back to generation for novel inputs.
+
+    \item \textbf{Attention visualization}: Visualizing which frames the cross-attention bottleneck focuses on could provide interpretability and help identify failure patterns.
+
+    \item \textbf{Contrastive pretraining}: Pretraining the encoder with a contrastive loss (matching pose sequences to text embeddings) before fine-tuning could improve feature quality.
+\end{itemize}
+
+
+% ============================================================
+%  7. CONCLUSION
+% ============================================================
+\newpage
+\section{Conclusion}
+
+In this project, we built an end-to-end deep learning pipeline for continuous sign language sentence recognition using the ISL\_CSLRT dataset. The system takes sign language videos as input, extracts pose and hand landmark features using MediaPipe Holistic, compresses the temporal sequence using a custom Transformer-based encoder with a cross-attention bottleneck, and generates the corresponding English sentence using a fine-tuned T5-small decoder.
+
+Our model achieved a BLEU score of 38.50, a chrF score of 58.70, and an exact match accuracy of 24.80\% on the test set of 300 videos. The WER of 0.42 and METEOR score of 0.47 further confirm that the model produces predictions that are semantically close to the ground truth, even when they are not exact word-for-word matches.
+
+The key contributions of this project include:
+\begin{itemize}
+    \item A practical pipeline for ISL sentence recognition that works with minimal hardware (trainable on Google Colab's free tier).
+    \item Use of a cross-attention bottleneck to handle variable-length video inputs without requiring sequence alignment.
+    \item A generation-based approach that can be extended to new sentences without architectural changes.
+\end{itemize}
+
+While the model has clear limitations — particularly the small vocabulary, lack of facial expression features, and signer-dependent performance — the results demonstrate that meaningful sign-to-text translation is achievable with relatively modest computational resources and a moderate-sized dataset.
+
+Future work should focus on scaling the dataset, incorporating facial landmarks, and exploring more efficient decoding strategies to move toward real-time sign language translation.
+
+
+\end{document}
